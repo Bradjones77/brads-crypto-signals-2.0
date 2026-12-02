@@ -3919,12 +3919,78 @@ def run_controlled_market_scanner():
         time.sleep(wait_seconds)
 
 
+def run_historical_audit_dec2026():
+    """Read-only snapshot; no market, AI, Telegram or execution calls."""
+    import json
+    import psycopg2
+    prefix = 'HISTORICAL AUDIT: '
+    def emit(label, value):
+        print(prefix + label + ' ' + json.dumps(value, default=str, separators=(',', ':')), flush=True)
+    conn = None
+    try:
+        url = os.environ.get('SIGNALS2_DATABASE_URL', '').strip()
+        if not url:
+            raise RuntimeError('Missing database configuration')
+        conn = psycopg2.connect(url, connect_timeout=10)
+        conn.set_session(readonly=True, isolation_level='REPEATABLE READ')
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '45s'")
+            cur.execute("SET LOCAL lock_timeout = '3s'")
+            def query(label, sql):
+                cur.execute(sql)
+                names = [d[0] for d in cur.description]
+                emit(label, [dict(zip(names, row)) for row in cur.fetchall()])
+            emit('START', 'read-only snapshot; returns are hypothetical, not executed trades')
+            query('INVENTORY', '''SELECT count(*) opportunities, min(o.created_at) first_seen,
+                max(o.created_at) last_seen, count(x.opportunity_id) linked,
+                count(*) FILTER (WHERE x.outcome_complete) completed,
+                count(*) FILTER (WHERE x.opportunity_id IS NULL) missing_outcome,
+                count(*) FILTER (WHERE NOT x.outcome_complete AND o.created_at < now()-interval '26 hours') overdue,
+                count(*) FILTER (WHERE x.outcome_complete AND x.return_24h_pct IS NULL) complete_missing_return,
+                count(*) FILTER (WHERE o.signal_sent) sent
+                FROM signals2_opportunities o LEFT JOIN signals2_outcomes x USING(opportunity_id)''')
+            base = ''' FROM signals2_opportunities o JOIN signals2_outcomes x USING(opportunity_id)
+                WHERE x.outcome_complete AND o.symbol NOT LIKE 'SIGNALS2%' AND o.direction IN ('LONG','SHORT')
+                AND o.created_at <= now()-interval '24 hours' AND x.return_24h_pct IS NOT NULL '''
+            # Cost assumption is illustrative only; percentage points, not actual fees.
+            metrics = '''count(*) n, count(DISTINCT o.symbol) symbols,
+                round(avg(x.return_24h_pct)::numeric,5) gross_mean_pct,
+                round(avg(x.return_24h_pct-0.12)::numeric,5) net_mean_pct_assumed,
+                round(100*avg((x.return_24h_pct>0.12)::int),2) net_positive_pct,
+                round((sum(greatest(x.return_24h_pct-0.12,0))/nullif(sum(greatest(0.12-x.return_24h_pct,0)),0))::numeric,4) net_profit_factor,
+                round(avg(x.max_favorable_excursion_pct)::numeric,5) mean_mfe,
+                round(avg(x.max_adverse_excursion_pct)::numeric,5) mean_mae'''
+            query('ALL', 'SELECT '+metrics+base)
+            band = "CASE WHEN o.final_confidence IS NULL THEN 'missing' WHEN o.final_confidence<40 THEN '<40' WHEN o.final_confidence<50 THEN '40-49' WHEN o.final_confidence<60 THEN '50-59' WHEN o.final_confidence<65 THEN '60-64' WHEN o.final_confidence<70 THEN '65-69' WHEN o.final_confidence<75 THEN '70-74' WHEN o.final_confidence<80 THEN '75-79' ELSE '80+' END"
+            query('CONFIDENCE', 'SELECT '+band+' band, '+metrics+base+' GROUP BY 1 ORDER BY 1')
+            query('DIRECTION', 'SELECT o.direction, '+metrics+base+' GROUP BY 1 ORDER BY 1')
+            query('WEEKLY', "SELECT date_trunc('week',o.created_at AT TIME ZONE 'UTC') week_utc, "+metrics+base+' GROUP BY 1 ORDER BY 1')
+            query('RECENT_HOLDOUT_BANDS', 'SELECT '+band+' band, '+metrics+base+" AND o.created_at >= now()-interval '8 days' GROUP BY 1 ORDER BY 1")
+            query('SYMBOL_TOP30', 'SELECT o.symbol, '+metrics+base+' GROUP BY 1 ORDER BY count(*) DESC, o.symbol LIMIT 30')
+            query('AI', "SELECT coalesce(o.ai_analysis->>'available','missing') ai_available, "+metrics+base+' GROUP BY 1 ORDER BY 1')
+            query('VERSIONS', 'SELECT o.model_version,o.strategy_version,o.memory_schema_version, '+metrics+base+' GROUP BY 1,2,3 ORDER BY count(*) DESC LIMIT 30')
+            query('REJECTIONS', 'SELECT o.decision,left(o.rejection_reason,180) reason,count(*) n FROM signals2_opportunities o GROUP BY 1,2 ORDER BY count(*) DESC LIMIT 15')
+            for horizon in ('30s','1m','5m','10m','30m','1h','4h','12h','24h'):
+                field = 'x.return_'+horizon+'_pct'
+                query('HORIZON_'+horizon, 'SELECT count('+field+') n, round(avg('+field+')::numeric,5) gross_mean_pct, round(avg('+field+'-0.12)::numeric,5) net_mean_pct_assumed, round(100*avg(('+field+'>0.12)::int),2) net_positive_pct'+base)
+            emit('COMPLETE', 'no writes; no sends; no trades; overlapping observations; 0.12 percentage-point assumed round-trip cost; no TP/SL ordering inferred')
+    except Exception as exc:
+        emit('FAIL', {'type': type(exc).__name__, 'sqlstate': getattr(exc, 'pgcode', None)})
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 if __name__ == "__main__":
     get_redis_client()
 
     try:
 
         development_self_test()
+
+        # One read-only historical audit per process start.
+        threading.Thread(target=run_historical_audit_dec2026,
+                         name="signals2-historical-audit", daemon=True).start()
 
         if os.environ.get("SIGNALS2_AI_TEST_ON_START", "").strip().lower() == "true":
             run_ai_one_shot_diagnostic()
