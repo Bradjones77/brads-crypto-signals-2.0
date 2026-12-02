@@ -4310,7 +4310,7 @@ def run_profitability_intelligence_dec2026():
                 SELECT o.created_at,o.symbol,o.direction,
                 CASE WHEN o.created_at < '2026-11-18 00:00+00' THEN 'development'
                      WHEN o.created_at < '2026-11-25 00:00+00' THEN 'validation'
-                     WHEN o.created_at < '2026-12-01 00:00+00' THEN 'recent' ELSE 'forward' END period,
+                     WHEN o.created_at < '2026-12-01 00:00+00' THEN 'recent' ELSE 'forward' END AS period,
                 o.technical_features->>'5m_trend' trend,
                 CASE WHEN jsonb_typeof(o.technical_features->'5m_rsi')='number' THEN (o.technical_features->>'5m_rsi')::double precision END rsi,
                 CASE WHEN jsonb_typeof(o.technical_features->'5m_atr_pct')='number' THEN (o.technical_features->>'5m_atr_pct')::double precision END atr,
@@ -4325,38 +4325,38 @@ def run_profitability_intelligence_dec2026():
                 AND NOT (o.created_at >= '2026-11-17 22:55+00' AND o.created_at < '2026-11-18 00:00+00')
                 AND NOT (o.created_at >= '2026-11-24 22:55+00' AND o.created_at < '2026-11-25 00:00+00')
                 AND NOT (o.created_at >= '2026-11-30 22:55+00' AND o.created_at < '2026-12-01 00:00+00')),
-                scored AS (SELECT period,direction,symbol,trend,(created_at AT TIME ZONE 'UTC')::date day,
-                CASE WHEN atr<0.15 THEN 'low' WHEN atr<0.4 THEN 'medium' ELSE 'high' END volatility,
-                CASE WHEN rsi<30 THEN 'oversold' WHEN rsi>70 THEN 'overbought' ELSE 'middle' END rsi_band,
+                scored AS (SELECT period,direction,symbol,trend,(created_at AT TIME ZONE 'UTC')::date AS obs_day,
+                CASE WHEN atr<0.15 THEN 'low' WHEN atr<0.4 THEN 'medium' ELSE 'high' END AS volatility,
+                CASE WHEN rsi<30 THEN 'oversold' WHEN rsi>70 THEN 'overbought' ELSE 'middle' END AS rsi_band,
                 horizon,(ret-r1)/nullif(1+(CASE WHEN direction='LONG' THEN 1 ELSE -1 END)*r1/100,0)-0.25 net
                 FROM raw CROSS JOIN LATERAL (VALUES (10,r10),(30,r30),(60,r60)) h(horizon,ret)
                 WHERE atr>=0 AND atr<100 AND rsi BETWEEN 0 AND 100 AND abs(r1)<100 AND abs(ret)<100
                 AND trend IN ('STRONG_BEARISH','BEARISH','NEUTRAL','BULLISH','STRONG_BULLISH')),
-                daily AS (SELECT period,direction,trend,volatility,rsi_band,horizon,day,
+                daily AS (SELECT period,direction,trend,volatility,rsi_band,horizon,obs_day,
                 count(*) n, sum(net) total, sum(greatest(net,0)) wins, sum(greatest(-net,0)) losses,
                 sum((net>0)::int) positives, avg(net) daily_mean
-                FROM scored GROUP BY period,direction,trend,volatility,rsi_band,horizon,day),
+                FROM scored GROUP BY period,direction,trend,volatility,rsi_band,horizon,obs_day),
                 agg AS MATERIALIZED (SELECT period,direction,trend,volatility,rsi_band,horizon,
                 sum(n) n,count(*) days,sum(total)/sum(n) net25,avg(daily_mean) day_mean,
                 sum(wins)/nullif(sum(losses),0) pf25,100.0*sum(positives)/sum(n) win_pct,
                 avg(daily_mean)-0.25/sqrt(count(*)::double precision) ranking_score
                 FROM daily GROUP BY period,direction,trend,volatility,rsi_band,horizon),
-                ranked AS (SELECT *,row_number() OVER(PARTITION BY direction ORDER BY ranking_score DESC,trend,volatility,rsi_band,horizon) rank
+                ranked AS (SELECT *,row_number() OVER(PARTITION BY direction ORDER BY ranking_score DESC,trend,volatility,rsi_band,horizon) AS cohort_rank
                 FROM agg WHERE period='development' AND n>=200 AND days>=20),
-                chosen AS (SELECT direction,trend,volatility,rsi_band,horizon,rank FROM ranked WHERE rank<=5)
+                chosen AS (SELECT direction,trend,volatility,rsi_band,horizon,cohort_rank FROM ranked WHERE cohort_rank<=5)
                 SELECT a.period,a.direction,a.trend,a.volatility,a.rsi_band,a.horizon,a.n,a.days,
                 round(a.net25::numeric,5) net25,round((a.net25-0.10)::numeric,5) net35,
                 round(a.day_mean::numeric,5) equal_day_net25,round(a.pf25::numeric,4) pf25,
-                round(a.win_pct::numeric,2) win_pct,c.rank
+                round(a.win_pct::numeric,2) win_pct,c.cohort_rank
                 FROM agg a JOIN chosen c USING(direction,trend,volatility,rsi_band,horizon)
-                ORDER BY a.direction,c.rank,a.period''')
+                ORDER BY a.direction,c.cohort_rank,a.period''')
             names=[d[0] for d in cur.description]
             rows=[dict(zip(names,row)) for row in cur.fetchall()]
         for row in rows:
             emit('COHORT',row)
         emit('COMPLETE',{'rows':len(rows),'live_decisions_changed':False,'limitations':'overlapping observations; delayed checkpoint entry; fixed time exits; no actual fills, liquidity history or stop ordering; ranking heuristic not calibrated confidence; historical periods reused; forward rows descriptive only'})
     except Exception as exc:
-        emit('FAIL',{'type':type(exc).__name__,'sqlstate':getattr(exc,'pgcode',None)})
+        emit('FAIL',{'type':type(exc).__name__,'sqlstate':getattr(exc,'pgcode',None),'statement_position':getattr(getattr(exc,'diag',None),'statement_position',None)})
     finally:
         if conn is not None: conn.close()
 
