@@ -3981,6 +3981,77 @@ def run_historical_audit_dec2026():
             conn.close()
 
 
+def run_scalping_research_dec2026():
+    """Fixed-rule exploratory research; never used for live decisions."""
+    import json
+    import psycopg2
+    conn = None
+    def emit(label, data):
+        print('SCALPING RESEARCH: '+label+' '+json.dumps(data, default=str, separators=(',', ':')), flush=True)
+    try:
+        conn = psycopg2.connect(os.environ['SIGNALS2_DATABASE_URL'], connect_timeout=10)
+        conn.set_session(readonly=True, isolation_level='REPEATABLE READ')
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '90s'")
+            cur.execute("SET LOCAL lock_timeout = '3s'")
+            emit('START', 'fixed historical windows; exploratory only; no writes or trades')
+            def query(label, sql):
+                cur.execute(sql)
+                names = [d[0] for d in cur.description]
+                emit(label, [dict(zip(names, row)) for row in cur.fetchall()])
+            keys = {'rsi':'5m_rsi','macd':'5m_macd_hist','mom':'5m_momentum_3','vol':'5m_volume_ratio','atr':'5m_atr_pct'}
+            # JSON numeric type guard prevents malformed historical features from aborting casts.
+            features = ','.join("CASE WHEN jsonb_typeof(o.technical_features->'%s')='number' THEN (o.technical_features->>'%s')::double precision END AS %s" % (key,key,alias) for alias,key in keys.items())
+            base = '''WITH raw AS MATERIALIZED (SELECT o.created_at,o.symbol,o.direction,
+                CASE WHEN o.direction='LONG' THEN 1 ELSE -1 END s,
+                CASE WHEN o.created_at < '2026-11-18 00:00+00' THEN 'development'
+                     WHEN o.created_at < '2026-11-25 00:00+00' THEN 'validation' ELSE 'recent' END period,
+                o.technical_features->>'5m_trend' trend, '''+features+''',
+                x.return_1m_pct r1,x.return_5m_pct r5,x.return_10m_pct r10,x.return_30m_pct r30,x.return_1h_pct r60
+                FROM signals2_opportunities o JOIN signals2_outcomes x USING(opportunity_id)
+                WHERE x.outcome_complete AND o.direction IN ('LONG','SHORT')
+                AND o.strategy_version='SIGNALS2_SCANNER_MEMORY_AI_V1'
+                AND o.created_at < '2026-12-01 00:00+00'
+                AND NOT (o.created_at >= '2026-11-17 23:00+00' AND o.created_at < '2026-11-18 00:00+00')
+                AND NOT (o.created_at >= '2026-11-24 23:00+00' AND o.created_at < '2026-11-25 00:00+00'))'''
+            query('COVERAGE',base+''' SELECT period,count(*) n,count(rsi) rsi,count(macd) macd,count(mom) momentum,count(vol) volume,count(atr) atr,count(trend) trend FROM raw GROUP BY period ORDER BY period''')
+            query('TREND_VALUES',base+''' SELECT trend,count(*) n FROM raw GROUP BY trend ORDER BY n DESC LIMIT 15''')
+            # Predeclared rules, no optimisation on validation/recent rows.
+            rules = ''' , scored AS (SELECT period,direction,symbol,created_at,rule,horizon,ret
+                FROM raw CROSS JOIN LATERAL (VALUES
+                ('baseline',true),('momentum_follow',s*mom>0),('momentum_reverse',s*mom<0),
+                ('macd_follow',s*macd>0),('momentum_macd',s*mom>0 AND s*macd>0),
+                ('rsi_follow',(s=1 AND rsi BETWEEN 52 AND 68) OR (s=-1 AND rsi BETWEEN 32 AND 48)),
+                ('rsi_reverse',(s=1 AND rsi<30) OR (s=-1 AND rsi>70)),
+                ('volume_momentum',vol>=1.5 AND s*mom>0),
+                ('volume_macd',vol>=1.5 AND s*macd>0),
+                ('trend_momentum',((s=1 AND upper(trend) IN ('BULLISH','UPTREND','UP')) OR (s=-1 AND upper(trend) IN ('BEARISH','DOWNTREND','DOWN'))) AND s*mom>0),
+                ('volatile_momentum',atr>=0.3 AND s*mom>0),
+                ('combined',vol>=1.2 AND s*mom>0 AND s*macd>0 AND ((s=1 AND rsi BETWEEN 52 AND 68) OR (s=-1 AND rsi BETWEEN 32 AND 48)))
+                ) AS rules(rule,passes)
+                CROSS JOIN LATERAL (VALUES ('1m',r1),('5m',r5),('10m',r10),('30m',r30),('60m',r60)) AS horizons(horizon,ret)
+                WHERE passes AND ret IS NOT NULL),
+                agg AS MATERIALIZED (SELECT period,direction,rule,horizon,count(*) n,count(DISTINCT symbol) symbols,
+                count(DISTINCT (created_at AT TIME ZONE 'UTC')::date) days,
+                round(avg(ret-0.12)::numeric,5) net12,round(avg(ret-0.25)::numeric,5) net25,
+                round(100*avg((ret>0.12)::int),2) positive12,
+                round((sum(greatest(ret-0.12,0))/nullif(sum(greatest(0.12-ret,0)),0))::numeric,4) pf12
+                FROM scored GROUP BY period,direction,rule,horizon),
+                ranked AS (SELECT *,row_number() OVER (PARTITION BY direction ORDER BY net12 DESC,rule,horizon) rank
+                FROM agg WHERE period='development' AND n>=500 AND days>=14 AND symbols>=5 AND rule<>'baseline'),
+                chosen AS (SELECT direction,rule,horizon FROM ranked WHERE rank<=8
+                UNION SELECT DISTINCT direction,rule,horizon FROM agg WHERE rule='baseline')
+                SELECT a.* FROM agg a JOIN chosen c USING(direction,rule,horizon)
+                ORDER BY direction,rule,horizon,period'''
+            query('RESULTS',base+rules)
+            emit('COMPLETE','fixed-time returns only; overlapping samples; 0.12 and 0.25 percentage-point cost scenarios; historical windows already observed in aggregate, not a fresh holdout; no TP/SL or execution simulation')
+    except Exception as exc:
+        emit('FAIL', {'type':type(exc).__name__,'sqlstate':getattr(exc,'pgcode',None)})
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 if __name__ == "__main__":
     get_redis_client()
 
@@ -3989,8 +4060,8 @@ if __name__ == "__main__":
         development_self_test()
 
         # One read-only historical audit per process start.
-        threading.Thread(target=run_historical_audit_dec2026,
-                         name="signals2-historical-audit", daemon=True).start()
+        threading.Thread(target=run_scalping_research_dec2026,
+                         name="signals2-scalping-research", daemon=True).start()
 
         if os.environ.get("SIGNALS2_AI_TEST_ON_START", "").strip().lower() == "true":
             run_ai_one_shot_diagnostic()
