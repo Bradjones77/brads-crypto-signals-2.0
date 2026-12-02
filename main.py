@@ -4526,6 +4526,103 @@ def run_ai_analyst_stage16():
     finally:
         if conn is not None: conn.close()
 
+def run_stage161_api_probe():
+    """One tiny synthetic request per process; no secrets or response text logged."""
+    def emit(**data):
+        print('STAGE 16.1 API: '+json.dumps(data), flush=True)
+    key=os.environ.get('OPENAI_API_KEY','').strip()
+    if not key or os.environ.get('SIGNALS2_AI_ENABLED','').strip().lower()!='true':
+        emit(status='SKIP', reason='AI disabled or key missing'); return
+    try:
+        req=urllib.request.Request('https://api.openai.com/v1/chat/completions',
+            data=json.dumps(dict(model='gpt-4o-mini',messages=[dict(role='user',content='Reply OK.')],max_tokens=8)).encode(),
+            headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'},method='POST')
+        with urllib.request.urlopen(req,timeout=20) as response:
+            data=json.loads(response.read(32768))
+        emit(status='PASS' if data.get('choices') else 'INVALID_RESPONSE',model='gpt-4o-mini')
+    except urllib.error.HTTPError as exc:
+        code='unknown'
+        try:
+            value=json.loads(exc.read(8192)).get('error',{}).get('code')
+            if value in ('insufficient_quota','rate_limit_exceeded','invalid_api_key','model_not_found','billing_hard_limit_reached'): code=value
+        except Exception: pass
+        emit(status='HTTP_ERROR',http_status=exc.code,error_code=code)
+    except Exception as exc:
+        emit(status='FAIL',error_type=type(exc).__name__)
+
+
+def stage161_short_replay(candles, stop_pct=1.0, target_pct=0.8):
+    """Short at first open; conservative stop-first, gap-aware stop, capped target."""
+    entry=float(candles[0]['open']); stop=entry*(1+stop_pct/100); target=entry*(1-target_pct/100)
+    for c in candles:
+        op,hi,lo=map(float,(c['open'],c['high'],c['low']))
+        if hi>=stop:
+            return 100*(entry-max(op,stop))/entry,'STOP'
+        if lo<=target:
+            return 100*(entry-target)/entry,'TARGET'
+    return 100*(entry-float(candles[-1]['close']))/entry,'TIME'
+
+
+def run_stage161_forward_replay():
+    """Bounded forward-only diagnostic, no database writes or signal changes."""
+    import psycopg2
+    from datetime import timedelta
+    def emit(label, **data):
+        print('STAGE 16.1 REPLAY: '+label+' '+json.dumps(data,default=str),flush=True)
+    conn=None
+    try:
+        emit('START',cutoff='2026-12-02 08:15 UTC',window='rolling 24h',max_candidates=12,stop_pct=1.0,target_pct=0.8,costs=[0.25,0.35])
+        conn=psycopg2.connect(os.environ['SIGNALS2_DATABASE_URL'],connect_timeout=10)
+        conn.set_session(readonly=True,isolation_level='REPEATABLE READ')
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '30s'")
+            cur.execute("SET LOCAL lock_timeout = '3s'")
+            cur.execute('''SELECT created_at,symbol FROM signals2_opportunities
+                WHERE strategy_version='SIGNALS2_SCANNER_MEMORY_AI_V1' AND direction='SHORT'
+                AND symbol IN ('BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','AVAXUSDT','LINKUSDT','LTCUSDT','BCHUSDT','DOTUSDT','TRXUSDT','ZECUSDT','SUIUSDT','TONUSDT','NEARUSDT','APTUSDT','UNIUSDT','AAVEUSDT')
+                AND created_at >= greatest('2026-12-02 08:15+00'::timestamptz,now()-interval '24 hours')
+                AND created_at <= now()-interval '65 minutes'
+                AND extract(hour FROM created_at AT TIME ZONE 'UTC')>=8 AND extract(hour FROM created_at AT TIME ZONE 'UTC')<16
+                AND technical_features->>'5m_trend'='BULLISH'
+                AND CASE WHEN jsonb_typeof(technical_features->'5m_rsi')='number' THEN (technical_features->>'5m_rsi')::double precision BETWEEN 70 AND 100 AND (technical_features->>'5m_rsi')::double precision>70 ELSE false END
+                ORDER BY created_at,symbol,opportunity_id LIMIT 500''')
+            rows=cur.fetchall()
+        conn.close(); conn=None
+        results=[]; missing=0; attempted=0; free_at=None
+        for ts,symbol in rows:
+            if free_at is not None and ts<free_at: continue
+            if attempted>=12: break
+            start=(int(ts.timestamp())//60+2)*60000
+            end=start+59*60000
+            free_at=datetime.fromtimestamp(end/1000,timezone.utc)
+            attempted+=1
+            try:
+                candles=bitget_market.get_historical_1m_candles(symbol,start,end)
+                if len(candles)!=59 or [c['timestamp'] for c in candles]!=list(range(start,end,60000)): raise ValueError('coverage')
+                gross,reason=stage161_short_replay(candles)
+                results.append(gross)
+                emit('TRADE',symbol=symbol,observed_at=ts,entry_ms=start,exit_reason=reason,gross_pct=round(gross,6))
+            except Exception as exc:
+                missing+=1; emit('MISSING',symbol=symbol,observed_at=ts,error_type=type(exc).__name__)
+            time.sleep(1)
+        for cost in (0.25,0.35):
+            vals=[5*(v-cost) for v in results]; wins=[v for v in vals if v>0]; losses=[v for v in vals if v<0]
+            emit('RESULT',cost_pct=cost,n=len(vals),net_usdt_500=round(sum(vals),4),wins=len(wins),losses=len(losses),mean_win_usdt=round(sum(wins)/len(wins),4) if wins else None,mean_loss_usdt=round(sum(losses)/len(losses),4) if losses else None)
+        emit('COMPLETE',candidate_rows=len(rows),attempted=attempted,missing=missing,live_decisions_changed=False,limitations='rolling repeated sample, not cumulative; bounded oldest-first; no real fills; OHLC stop-first; assumed costs; experimental exit rules; no confidence calibration')
+    except Exception as exc:
+        emit('FAIL',error_type=type(exc).__name__,sqlstate=getattr(exc,'pgcode',None))
+    finally:
+        if conn is not None: conn.close()
+
+
+def run_stage161_worker():
+    run_stage161_api_probe()
+    while True:
+        run_stage161_forward_replay()
+        time.sleep(3600)
+
+
+
 def run_stage14_research_sequence():
     run_advanced_validation_dec2026()
     run_profitability_intelligence_dec2026()
@@ -4543,6 +4640,8 @@ if __name__ == "__main__":
         # One read-only historical audit per process start.
         threading.Thread(target=run_stage14_research_sequence,
                          name="signals2-advanced-validation", daemon=True).start()
+
+        threading.Thread(target=run_stage161_worker, name="signals2-stage161", daemon=True).start()
 
         if os.environ.get("SIGNALS2_AI_TEST_ON_START", "").strip().lower() == "true":
             run_ai_one_shot_diagnostic()
