@@ -3560,6 +3560,11 @@ def run_controlled_market_scanner():
                 all_symbol_analyses=list(analyses.values()),
             )
 
+            try:
+                log_market_selection_stage13(tickers, analyses, candidate_symbols, observed_at)
+            except Exception as shadow_exc:
+                print("MARKET SELECTION: FAIL " + type(shadow_exc).__name__, flush=True)
+
             connection = memory_engine.connect()
 
             # Do not duplicate any candidate already stored for this closed
@@ -4145,6 +4150,45 @@ def run_execution_research_dec2026():
             conn.close()
 
 
+def log_market_selection_stage13(tickers, analyses, candidate_symbols, observed_at):
+    """Shadow diagnostics only; never changes candidate selection or execution."""
+    import json
+    import math
+    crypto = set("BTC ETH SOL XRP BNB DOGE ADA AVAX LINK LTC BCH DOT TRX ZEC SUI TON NEAR APT UNI AAVE".split())
+    def number(value):
+        try:
+            v = float(value)
+            return v if math.isfinite(v) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+    snapshots = {str(t.get('symbol','')).upper(): t for t in tickers if isinstance(t, dict)}
+    rows = []
+    for symbol in candidate_symbols:
+        t = snapshots.get(symbol, {})
+        frame = analyses[symbol].get('timeframes', {}).get('5m', {})
+        atr = number(frame.get('atr_pct'))
+        rsi = number(frame.get('rsi'))
+        trend = (frame.get('trend') or {}).get('trend')
+        bid, ask = number(t.get('bidPr')), number(t.get('askPr'))
+        spread = 100*(ask-bid)/((ask+bid)/2) if bid is not None and ask is not None and 0 < bid <= ask else None
+        turnover = number(t.get('usdtVolume'))
+        reasons = []
+        if symbol not in {c+'USDT' for c in crypto}: reasons.append('outside_research_allowlist')
+        if atr is None or atr < 0.4: reasons.append('atr_below_threshold_or_missing')
+        if spread is None or spread > 0.05: reasons.append('spread_wide_or_missing')
+        if turnover is None or turnover < 10000000: reasons.append('turnover_low_or_missing')
+        # ATR is a movement proxy, not a forecast of profit or executable return.
+        movement_proxy = atr-0.25 if atr is not None else None
+        rows.append(dict(symbol=symbol, atr_pct=atr, rsi=rsi, trend=trend,
+                         spread_pct=spread, turnover_usdt=turnover,
+                         atr_minus_assumed_cost_pct=movement_proxy,
+                         shadow_eligible=not reasons, reasons=reasons))
+    rows.sort(key=lambda r: (not r['shadow_eligible'], -(r['atr_minus_assumed_cost_pct'] if r['atr_minus_assumed_cost_pct'] is not None else -1e9), r['symbol']))
+    print('MARKET SELECTION: SHADOW '+json.dumps(dict(observed_at=str(observed_at),
+          ticker_snapshot='before candle analysis; not execution-time quote',
+          eligible=sum(r['shadow_eligible'] for r in rows), rows=rows), separators=(',', ':')), flush=True)
+
+
 def run_advanced_validation_dec2026():
     """Frozen checkpoint candidate; read-only, no execution or signal decisions."""
     import math
@@ -4231,6 +4275,11 @@ def run_advanced_validation_dec2026():
                     by_symbol=defaultdict(list)
                     for t in trades: by_symbol[t[1]].append(t)
                     emit('SYMBOLS',{'period':period,'results':[dict(symbol=k,**stats(v)) for k,v in sorted(by_symbol.items())]})
+            # Stage 13 candidate frozen independently of the original baseline.
+            high_atr = [r for r in candidates if r[3] >= 0.4 and (period != 'forward' or r[0] >= datetime(2026, 12, 2, 4, 0, tzinfo=timezone.utc))]
+            for cost in (0.12, 0.25, 0.35):
+                emit('HIGH_ATR_FROZEN', dict(period=period, cost=cost,
+                     checkpoint_stop=1.0, **stats(replay(high_atr, cost, 1.0))))
             # Exploratory variations on development only; never select from forward data.
             if period=='development':
                 for name,subset in [('all',candidates),('rsi75',[r for r in candidates if r[2]>=75]),('rsi80',[r for r in candidates if r[2]>=80]),('atr_low',[r for r in candidates if r[3]<0.15]),('atr_medium',[r for r in candidates if 0.15<=r[3]<0.4]),('atr_high',[r for r in candidates if r[3]>=0.4])]:
