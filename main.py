@@ -4145,6 +4145,104 @@ def run_execution_research_dec2026():
             conn.close()
 
 
+def run_advanced_validation_dec2026():
+    """Frozen checkpoint candidate; read-only, no execution or signal decisions."""
+    import math
+    import json
+    import psycopg2
+    from datetime import timedelta
+    from collections import defaultdict
+    conn = None
+    def emit(label, data):
+        print('ADVANCED VALIDATION: '+label+' '+json.dumps(data, default=str, separators=(',', ':')), flush=True)
+    def replay(rows, cost, stop=None):
+        free_at = None
+        trades = []
+        for ts,symbol,rsi,atr,vol,rr in rows:
+            if free_at is not None and ts < free_at:
+                continue
+            entry = rr[0]
+            for minute,ret in zip((5,10,30,60),rr[1:]):
+                gross = (ret-entry)/(1-entry/100)
+                if minute == 60 or (stop is not None and gross <= -stop):
+                    trades.append((ts,symbol,gross-cost))
+                    free_at = ts+timedelta(minutes=minute+1)
+                    break
+        return trades
+    def stats(trades):
+        vals = [t[2] for t in trades]
+        wins = [v for v in vals if v>0]; losses = [v for v in vals if v<0]
+        n = len(vals); equity=peak=dd=0.0; streak=worst=0
+        for v in vals:
+            equity+=v; peak=max(peak,equity); dd=max(dd,peak-equity)
+            streak=streak+1 if v<0 else 0; worst=max(worst,streak)
+        days = len({t[0].date() for t in trades})
+        return dict(n=n,net_pct=round(sum(vals)/n,6) if n else None,
+            profit_usdt_500=round(5*sum(vals),4),pf=round(sum(wins)/-sum(losses),4) if losses else None,
+            win_pct=round(100*len(wins)/n,2) if n else None,
+            mean_win_usdt=round(5*sum(wins)/len(wins),4) if wins else None,
+            mean_loss_usdt=round(5*sum(losses)/len(losses),4) if losses else None,
+            drawdown_usdt_500=round(5*dd,4),loss_streak=worst,active_days=days,
+            trades_per_active_day=round(n/days,3) if days else None,
+            net_without_top3_usdt=round(5*(sum(vals)-sum(sorted(wins,reverse=True)[:3])),4),
+            best_trade_usdt=round(5*max(vals),4) if n else None)
+    try:
+        emit('START', {'forward_cutoff_utc':'2026-12-02 03:15:00','frozen':'SHORT RSI>70 BULLISH 08-16 UTC; 1m checkpoint entry; 60m checkpoint exit; one global position','costs_pct':[0.12,0.25,0.35]})
+        conn=psycopg2.connect(os.environ['SIGNALS2_DATABASE_URL'],connect_timeout=10)
+        conn.set_session(readonly=True,isolation_level='REPEATABLE READ')
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '90s'")
+            cur.execute("SET LOCAL lock_timeout = '3s'")
+            cur.execute('''WITH raw AS (SELECT o.opportunity_id,o.created_at,o.symbol,
+                CASE WHEN o.created_at < '2026-11-18 00:00+00' THEN 'development'
+                     WHEN o.created_at < '2026-11-25 00:00+00' THEN 'validation' WHEN o.created_at < '2026-12-01 00:00+00' THEN 'recent' ELSE 'forward' END period,
+                o.technical_features->>'5m_trend' trend,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_rsi')='number' THEN (o.technical_features->>'5m_rsi')::double precision END rsi,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_macd_hist')='number' THEN (o.technical_features->>'5m_macd_hist')::double precision END macd,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_momentum_3')='number' THEN (o.technical_features->>'5m_momentum_3')::double precision END mom,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_volume_ratio')='number' THEN (o.technical_features->>'5m_volume_ratio')::double precision END vol,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_atr_pct')='number' THEN (o.technical_features->>'5m_atr_pct')::double precision END atr,
+                x.return_1m_pct,x.return_5m_pct,x.return_10m_pct,x.return_30m_pct,x.return_1h_pct
+                FROM signals2_opportunities o JOIN signals2_outcomes x USING(opportunity_id)
+                WHERE x.outcome_complete AND o.direction='SHORT'
+                AND o.strategy_version='SIGNALS2_SCANNER_MEMORY_AI_V1'
+                AND o.symbol IN ('BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','AVAXUSDT','LINKUSDT','LTCUSDT','BCHUSDT','DOTUSDT','TRXUSDT','ZECUSDT','SUIUSDT','TONUSDT','NEARUSDT','APTUSDT','UNIUSDT','AAVEUSDT')
+                AND extract(hour FROM o.created_at AT TIME ZONE 'UTC')>=8 AND extract(hour FROM o.created_at AT TIME ZONE 'UTC')<16
+                AND (o.created_at < '2026-12-01 00:00+00' OR o.created_at >= '2026-12-02 03:15+00') AND o.created_at <= now()-interval '24 hours 5 minutes' AND NOT (o.created_at >= '2026-11-17 23:00+00' AND o.created_at < '2026-11-18 00:00+00') AND NOT (o.created_at >= '2026-11-24 23:00+00' AND o.created_at < '2026-11-25 00:00+00'))
+                SELECT period,CASE WHEN trend='BULLISH' THEN 'rsi_reverse' ELSE 'combined' END rule,
+                created_at,symbol,rsi,atr,vol,return_1m_pct,return_5m_pct,return_10m_pct,return_30m_pct,return_1h_pct
+                FROM raw WHERE atr>=0 AND vol>=0 AND rsi BETWEEN 0 AND 100 AND
+                (trend='BULLISH' AND rsi>70)
+                ORDER BY created_at,symbol,opportunity_id''')
+            rows=cur.fetchall()
+        conn.close(); conn=None
+        groups=defaultdict(list); invalid=0
+        for period,rule,ts,symbol,rsi,atr,vol,*returns in rows:
+            if any(v is None or not math.isfinite(float(v)) or abs(float(v))>=100 for v in returns) or any(v is None or not math.isfinite(float(v)) for v in (rsi,atr,vol)):
+                invalid+=1; continue
+            groups[period].append((ts,symbol,float(rsi),float(atr),float(vol),[float(v) for v in returns]))
+        emit('COVERAGE',{'matched':len(rows),'invalid':invalid,'periods':{p:len(groups[p]) for p in ('development','validation','recent','forward')}})
+        for period in ('development','validation','recent','forward'):
+            candidates=groups[period]
+            for cost in (0.12,0.25,0.35):
+                trades=replay(candidates,cost)
+                emit('FROZEN',dict(period=period,cost=cost,**stats(trades)))
+                if cost==0.25:
+                    by_symbol=defaultdict(list)
+                    for t in trades: by_symbol[t[1]].append(t)
+                    emit('SYMBOLS',{'period':period,'results':[dict(symbol=k,**stats(v)) for k,v in sorted(by_symbol.items())]})
+            # Exploratory variations on development only; never select from forward data.
+            if period=='development':
+                for name,subset in [('all',candidates),('rsi75',[r for r in candidates if r[2]>=75]),('rsi80',[r for r in candidates if r[2]>=80]),('atr_low',[r for r in candidates if r[3]<0.15]),('atr_medium',[r for r in candidates if 0.15<=r[3]<0.4]),('atr_high',[r for r in candidates if r[3]>=0.4])]:
+                    for stop in (None,0.5,1.0):
+                        emit('EXPLORATORY',dict(filter=name,checkpoint_stop=stop,cost=0.25,**stats(replay(subset,0.25,stop))))
+        emit('COMPLETE','read-only; forward cutoff fixed; checkpoint proxies only; no actual fills or intrabar stops; costs assumed; no orders or sends; forward sample may be empty')
+    except Exception as exc:
+        emit('FAIL',{'type':type(exc).__name__,'sqlstate':getattr(exc,'pgcode',None)})
+    finally:
+        if conn is not None: conn.close()
+
+
 if __name__ == "__main__":
     get_redis_client()
 
@@ -4153,8 +4251,8 @@ if __name__ == "__main__":
         development_self_test()
 
         # One read-only historical audit per process start.
-        threading.Thread(target=run_execution_research_dec2026,
-                         name="signals2-execution-research", daemon=True).start()
+        threading.Thread(target=run_advanced_validation_dec2026,
+                         name="signals2-advanced-validation", daemon=True).start()
 
         if os.environ.get("SIGNALS2_AI_TEST_ON_START", "").strip().lower() == "true":
             run_ai_one_shot_diagnostic()
