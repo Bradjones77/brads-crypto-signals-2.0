@@ -4361,9 +4361,87 @@ def run_profitability_intelligence_dec2026():
         if conn is not None: conn.close()
 
 
+
+def run_memory_optimisation_stage15():
+    """Chronological shadow memory experiment, never changes production scores."""
+    import json, math, psycopg2
+    from collections import defaultdict, deque
+    from datetime import timedelta, timezone
+    conn = None
+    def emit(label, data):
+        print('MEMORY OPTIMISATION: '+label+' '+json.dumps(data,default=str,separators=(',',':')),flush=True)
+    try:
+        emit('START',dict(mode='walk-forward shadow',cost_pct=0.25,stress_pct=0.35,
+             lookback_days=28,min_samples=30,min_days=10,minimum_stress_mean_pct=0.05,
+             minimum_stress_pf=1.2,entry='1m checkpoint',exit='60m checkpoint',
+             maturity_minutes=1445,forward_cutoff='2026-12-02 04:00 UTC'))
+        conn=psycopg2.connect(os.environ['SIGNALS2_DATABASE_URL'],connect_timeout=10)
+        conn.set_session(readonly=True,isolation_level='REPEATABLE READ')
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '90s'")
+            cur.execute("SET LOCAL lock_timeout = '3s'")
+            cur.execute("WITH raw AS MATERIALIZED (\n                SELECT o.created_at,o.symbol,o.direction,\n                CASE WHEN o.created_at < '2026-11-18 00:00+00' THEN 'development'\n                     WHEN o.created_at < '2026-11-25 00:00+00' THEN 'validation'\n                     WHEN o.created_at < '2026-12-01 00:00+00' THEN 'recent' ELSE 'forward' END AS period,\n                o.technical_features->>'5m_trend' trend,\n                CASE WHEN jsonb_typeof(o.technical_features->'5m_rsi')='number' THEN (o.technical_features->>'5m_rsi')::double precision END rsi,\n                CASE WHEN jsonb_typeof(o.technical_features->'5m_atr_pct')='number' THEN (o.technical_features->>'5m_atr_pct')::double precision END atr,\n                x.return_1m_pct::double precision r1,x.return_10m_pct::double precision r10,\n                x.return_30m_pct::double precision r30,x.return_1h_pct::double precision r60\n                FROM signals2_opportunities o JOIN signals2_outcomes x USING(opportunity_id)\n                WHERE x.outcome_complete AND o.direction IN ('LONG','SHORT')\n                AND o.strategy_version='SIGNALS2_SCANNER_MEMORY_AI_V1'\n                AND o.symbol IN ('BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','AVAXUSDT','LINKUSDT','LTCUSDT','BCHUSDT','DOTUSDT','TRXUSDT','ZECUSDT','SUIUSDT','TONUSDT','NEARUSDT','APTUSDT','UNIUSDT','AAVEUSDT')\n                AND o.created_at <= now()-interval '24 hours 5 minutes'\n                AND (o.created_at < '2026-12-01 00:00+00' OR o.created_at >= '2026-12-02 04:00+00')\n                AND NOT (o.created_at >= '2026-11-17 22:55+00' AND o.created_at < '2026-11-18 00:00+00')\n                AND NOT (o.created_at >= '2026-11-24 22:55+00' AND o.created_at < '2026-11-25 00:00+00')\n                AND NOT (o.created_at >= '2026-11-30 22:55+00' AND o.created_at < '2026-12-01 00:00+00')) SELECT period,created_at,symbol,direction,trend,rsi,atr,r1,r60\n FROM raw WHERE atr>=0 AND atr<100 AND rsi BETWEEN 0 AND 100 AND abs(r1)<100 AND abs(r60)<100\n AND trend IN ('STRONG_BEARISH','BEARISH','NEUTRAL','BULLISH','STRONG_BULLISH')\n ORDER BY created_at,symbol,direction")
+            rows=cur.fetchall()
+        conn.close(); conn=None
+        history=defaultdict(deque); pending=deque(); cohort_free={}
+        trades=defaultdict(list); free={}; coverage=defaultdict(int); invalid=0
+        day=None; scores={}
+        for period,ts,symbol,direction,trend,rsi,atr,r1,r60 in rows:
+            vals=[float(v) for v in (rsi,atr,r1,r60)]
+            if not all(math.isfinite(v) for v in vals):
+                invalid+=1; continue
+            rsi,atr,r1,r60=vals
+            ts=ts.astimezone(timezone.utc)
+            key=(direction,trend,'low' if atr<0.15 else 'medium' if atr<0.4 else 'high',
+                 'oversold' if rsi<30 else 'overbought' if rsi>70 else 'middle')
+            gross=(r60-r1)/(1+(1 if direction=='LONG' else -1)*r1/100)
+            if ts.date()!=day:
+                day=ts.date(); boundary=ts.replace(hour=0,minute=0,second=0,microsecond=0)
+                while pending and pending[0][0]+timedelta(minutes=1445)<=boundary:
+                    t,k,g=pending.popleft(); history[k].append((t,g))
+                scores={}
+                for k,h in history.items():
+                    while h and h[0][0]<boundary-timedelta(days=28): h.popleft()
+                    if len(h)<30 or len({t.date() for t,g in h})<10: continue
+                    stress=[g-0.35 for t,g in h]
+                    mean=sum(stress)/len(stress); loss=sum(-v for v in stress if v<0)
+                    pf=sum(v for v in stress if v>0)/loss if loss else None
+                    if mean>=0.05 and pf is not None and pf>=1.2: scores[k]=mean
+            coverage[period]+=1
+            # One non-overlapping observation per cohort, across symbols, for training.
+            if key not in cohort_free or ts>=cohort_free[key]:
+                pending.append((ts,key,gross)); cohort_free[key]=ts+timedelta(minutes=61)
+            # Same deterministic ordering and global position constraint for both policies.
+            for policy in ('baseline','memory_gate'):
+                if policy=='memory_gate' and key not in scores: continue
+                k=(period,policy)
+                if k in free and ts<free[k]: continue
+                trades[k].append((ts,gross)); free[k]=ts+timedelta(minutes=61)
+        emit('COVERAGE',dict(rows=len(rows),invalid=invalid,periods=dict(coverage)))
+        for period in ('development','validation','recent','forward'):
+            for policy in ('baseline','memory_gate'):
+                t=trades[(period,policy)]
+                for cost in (0.25,0.35):
+                    v=[g-cost for _,g in t]; w=[x for x in v if x>0]; l=[x for x in v if x<0]
+                    equity=peak=dd=0.0
+                    for x in v:
+                        equity+=x; peak=max(peak,equity); dd=max(dd,peak-equity)
+                    emit('RESULT',dict(period=period,policy=policy,cost_pct=cost,n=len(v),
+                         net_usdt_500=round(5*sum(v),4),mean_net_pct=round(sum(v)/len(v),6) if v else None,
+                         pf=round(sum(w)/-sum(l),4) if l else None,
+                         win_pct=round(100*len(w)/len(v),2) if v else None,
+                         mean_win_usdt=round(5*sum(w)/len(w),4) if w else None,
+                         drawdown_usdt_500=round(5*dd,4),active_days=len({ts.date() for ts,g in t})))
+        emit('COMPLETE',dict(live_decisions_changed=False,limitations='historical complete-case selection; checkpoint proxies; no actual fills or stops; training availability approximated by 24h5m lag, not verified historical completion timestamp; cohorts can overlap each other; experimental thresholds; not calibrated confidence; historical periods reused'))
+    except Exception as exc:
+        emit('FAIL',dict(type=type(exc).__name__,sqlstate=getattr(exc,'pgcode',None),statement_position=getattr(getattr(exc,'diag',None),'statement_position',None)))
+    finally:
+        if conn is not None: conn.close()
+
 def run_stage14_research_sequence():
     run_advanced_validation_dec2026()
     run_profitability_intelligence_dec2026()
+    run_memory_optimisation_stage15()
 
 
 if __name__ == "__main__":
