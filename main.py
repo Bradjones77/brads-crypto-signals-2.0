@@ -4292,6 +4292,80 @@ def run_advanced_validation_dec2026():
         if conn is not None: conn.close()
 
 
+def run_profitability_intelligence_dec2026():
+    """Read-only cohort research; no live confidence or order decisions."""
+    import json
+    import psycopg2
+    conn = None
+    def emit(label, data):
+        print('PROFITABILITY INTELLIGENCE: '+label+' '+json.dumps(data, default=str, separators=(',', ':')), flush=True)
+    try:
+        emit('START', {'cost_pct':0.25,'stress_pct':0.35,'forward_cutoff':'2026-12-02 04:00 UTC','mode':'historical cohort research only'})
+        conn=psycopg2.connect(os.environ['SIGNALS2_DATABASE_URL'],connect_timeout=10)
+        conn.set_session(readonly=True,isolation_level='REPEATABLE READ')
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '90s'")
+            cur.execute("SET LOCAL lock_timeout = '3s'")
+            cur.execute('''WITH raw AS MATERIALIZED (
+                SELECT o.created_at,o.symbol,o.direction,
+                CASE WHEN o.created_at < '2026-11-18 00:00+00' THEN 'development'
+                     WHEN o.created_at < '2026-11-25 00:00+00' THEN 'validation'
+                     WHEN o.created_at < '2026-12-01 00:00+00' THEN 'recent' ELSE 'forward' END period,
+                o.technical_features->>'5m_trend' trend,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_rsi')='number' THEN (o.technical_features->>'5m_rsi')::double precision END rsi,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_atr_pct')='number' THEN (o.technical_features->>'5m_atr_pct')::double precision END atr,
+                x.return_1m_pct::double precision r1,x.return_10m_pct::double precision r10,
+                x.return_30m_pct::double precision r30,x.return_1h_pct::double precision r60
+                FROM signals2_opportunities o JOIN signals2_outcomes x USING(opportunity_id)
+                WHERE x.outcome_complete AND o.direction IN ('LONG','SHORT')
+                AND o.strategy_version='SIGNALS2_SCANNER_MEMORY_AI_V1'
+                AND o.symbol IN ('BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','AVAXUSDT','LINKUSDT','LTCUSDT','BCHUSDT','DOTUSDT','TRXUSDT','ZECUSDT','SUIUSDT','TONUSDT','NEARUSDT','APTUSDT','UNIUSDT','AAVEUSDT')
+                AND o.created_at <= now()-interval '24 hours 5 minutes'
+                AND (o.created_at < '2026-12-01 00:00+00' OR o.created_at >= '2026-12-02 04:00+00')
+                AND NOT (o.created_at >= '2026-11-17 22:55+00' AND o.created_at < '2026-11-18 00:00+00')
+                AND NOT (o.created_at >= '2026-11-24 22:55+00' AND o.created_at < '2026-11-25 00:00+00')
+                AND NOT (o.created_at >= '2026-11-30 22:55+00' AND o.created_at < '2026-12-01 00:00+00')),
+                scored AS (SELECT period,direction,symbol,trend,(created_at AT TIME ZONE 'UTC')::date day,
+                CASE WHEN atr<0.15 THEN 'low' WHEN atr<0.4 THEN 'medium' ELSE 'high' END volatility,
+                CASE WHEN rsi<30 THEN 'oversold' WHEN rsi>70 THEN 'overbought' ELSE 'middle' END rsi_band,
+                horizon,(ret-r1)/nullif(1+(CASE WHEN direction='LONG' THEN 1 ELSE -1 END)*r1/100,0)-0.25 net
+                FROM raw CROSS JOIN LATERAL (VALUES (10,r10),(30,r30),(60,r60)) h(horizon,ret)
+                WHERE atr>=0 AND atr<100 AND rsi BETWEEN 0 AND 100 AND abs(r1)<100 AND abs(ret)<100
+                AND trend IN ('STRONG_BEARISH','BEARISH','NEUTRAL','BULLISH','STRONG_BULLISH')),
+                daily AS (SELECT period,direction,trend,volatility,rsi_band,horizon,day,
+                count(*) n, sum(net) total, sum(greatest(net,0)) wins, sum(greatest(-net,0)) losses,
+                sum((net>0)::int) positives, avg(net) daily_mean
+                FROM scored GROUP BY period,direction,trend,volatility,rsi_band,horizon,day),
+                agg AS MATERIALIZED (SELECT period,direction,trend,volatility,rsi_band,horizon,
+                sum(n) n,count(*) days,sum(total)/sum(n) net25,avg(daily_mean) day_mean,
+                sum(wins)/nullif(sum(losses),0) pf25,100.0*sum(positives)/sum(n) win_pct,
+                avg(daily_mean)-0.25/sqrt(count(*)::double precision) ranking_score
+                FROM daily GROUP BY period,direction,trend,volatility,rsi_band,horizon),
+                ranked AS (SELECT *,row_number() OVER(PARTITION BY direction ORDER BY ranking_score DESC,trend,volatility,rsi_band,horizon) rank
+                FROM agg WHERE period='development' AND n>=200 AND days>=20),
+                chosen AS (SELECT direction,trend,volatility,rsi_band,horizon,rank FROM ranked WHERE rank<=5)
+                SELECT a.period,a.direction,a.trend,a.volatility,a.rsi_band,a.horizon,a.n,a.days,
+                round(a.net25::numeric,5) net25,round((a.net25-0.10)::numeric,5) net35,
+                round(a.day_mean::numeric,5) equal_day_net25,round(a.pf25::numeric,4) pf25,
+                round(a.win_pct::numeric,2) win_pct,c.rank
+                FROM agg a JOIN chosen c USING(direction,trend,volatility,rsi_band,horizon)
+                ORDER BY a.direction,c.rank,a.period''')
+            names=[d[0] for d in cur.description]
+            rows=[dict(zip(names,row)) for row in cur.fetchall()]
+        for row in rows:
+            emit('COHORT',row)
+        emit('COMPLETE',{'rows':len(rows),'live_decisions_changed':False,'limitations':'overlapping observations; delayed checkpoint entry; fixed time exits; no actual fills, liquidity history or stop ordering; ranking heuristic not calibrated confidence; historical periods reused; forward rows descriptive only'})
+    except Exception as exc:
+        emit('FAIL',{'type':type(exc).__name__,'sqlstate':getattr(exc,'pgcode',None)})
+    finally:
+        if conn is not None: conn.close()
+
+
+def run_stage14_research_sequence():
+    run_advanced_validation_dec2026()
+    run_profitability_intelligence_dec2026()
+
+
 if __name__ == "__main__":
     get_redis_client()
 
@@ -4300,7 +4374,7 @@ if __name__ == "__main__":
         development_self_test()
 
         # One read-only historical audit per process start.
-        threading.Thread(target=run_advanced_validation_dec2026,
+        threading.Thread(target=run_stage14_research_sequence,
                          name="signals2-advanced-validation", daemon=True).start()
 
         if os.environ.get("SIGNALS2_AI_TEST_ON_START", "").strip().lower() == "true":
