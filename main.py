@@ -4050,6 +4050,101 @@ def run_adaptive_research_dec2026():
             conn.close()
 
 
+def run_execution_research_dec2026():
+    """Read-only checkpoint replay, not an intrabar execution backtest."""
+    import json
+    import math
+    import psycopg2
+    from datetime import timedelta
+    conn = None
+    def emit(label, data):
+        print('EXECUTION RESEARCH: '+label+' '+json.dumps(data, default=str, separators=(',', ':')), flush=True)
+    try:
+        emit('START', 'two frozen Stage 10 candidates; checkpoint-only replay; no writes or trades')
+        conn = psycopg2.connect(os.environ['SIGNALS2_DATABASE_URL'], connect_timeout=10)
+        conn.set_session(readonly=True, isolation_level='REPEATABLE READ')
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '90s'")
+            cur.execute("SET LOCAL lock_timeout = '3s'")
+            cur.execute('''WITH raw AS (SELECT o.opportunity_id,o.created_at,o.symbol,
+                CASE WHEN o.created_at < '2026-11-18 00:00+00' THEN 'development'
+                     WHEN o.created_at < '2026-11-25 00:00+00' THEN 'validation' ELSE 'recent' END period,
+                o.technical_features->>'5m_trend' trend,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_rsi')='number' THEN (o.technical_features->>'5m_rsi')::double precision END rsi,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_macd_hist')='number' THEN (o.technical_features->>'5m_macd_hist')::double precision END macd,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_momentum_3')='number' THEN (o.technical_features->>'5m_momentum_3')::double precision END mom,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_volume_ratio')='number' THEN (o.technical_features->>'5m_volume_ratio')::double precision END vol,
+                CASE WHEN jsonb_typeof(o.technical_features->'5m_atr_pct')='number' THEN (o.technical_features->>'5m_atr_pct')::double precision END atr,
+                x.return_1m_pct,x.return_5m_pct,x.return_10m_pct,x.return_30m_pct,x.return_1h_pct
+                FROM signals2_opportunities o JOIN signals2_outcomes x USING(opportunity_id)
+                WHERE x.outcome_complete AND o.direction='SHORT'
+                AND o.strategy_version='SIGNALS2_SCANNER_MEMORY_AI_V1'
+                AND o.symbol IN ('BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','AVAXUSDT','LINKUSDT','LTCUSDT','BCHUSDT','DOTUSDT','TRXUSDT','ZECUSDT','SUIUSDT','TONUSDT','NEARUSDT','APTUSDT','UNIUSDT','AAVEUSDT')
+                AND extract(hour FROM o.created_at AT TIME ZONE 'UTC')>=8 AND extract(hour FROM o.created_at AT TIME ZONE 'UTC')<16
+                AND o.created_at < '2026-12-01 00:00+00')
+                SELECT period,CASE WHEN trend='BULLISH' THEN 'rsi_reverse' ELSE 'combined' END rule,
+                created_at,symbol,return_1m_pct,return_5m_pct,return_10m_pct,return_30m_pct,return_1h_pct
+                FROM raw WHERE atr>=0 AND vol>=0 AND rsi BETWEEN 0 AND 100 AND
+                ((trend='BULLISH' AND rsi>70) OR (trend='BEARISH' AND vol>=1.2 AND mom<0 AND macd<0 AND rsi BETWEEN 32 AND 48))
+                ORDER BY created_at,symbol,opportunity_id''')
+            rows = cur.fetchall()
+        conn.close()
+        conn = None
+        groups = {}
+        missing = 0
+        for period,rule,ts,symbol,*returns in rows:
+            if any(v is None or not math.isfinite(float(v)) or abs(float(v))>=100 for v in returns):
+                missing += 1
+                continue
+            groups.setdefault((period,rule),[]).append((ts,symbol,[float(v) for v in returns]))
+        emit('COVERAGE', {'matched':len(rows),'excluded_invalid_or_missing':missing,'groups':[{'period':p,'rule':r,'n':len(v)} for (p,r),v in sorted(groups.items())]})
+        for (period,rule), candidates in sorted(groups.items()):
+            results = []
+            for delay in (0,1):
+                for horizon in (10,30,60):
+                    for tp,sl in ((None,None),(0.5,0.3),(1.0,0.5)):
+                        for cost in (0.12,0.25):
+                            free_at = None
+                            pnl = []
+                            exits = {'target':0,'stop':0,'time':0}
+                            for ts,symbol,rr in candidates:
+                                if free_at is not None and ts < free_at:
+                                    continue
+                                entry = rr[0] if delay else 0.0
+                                # SHORT return is 100*(entry_price-future_price)/entry_price.
+                                # Rebase to delayed checkpoint price, not original price.
+                                for minute,ret in zip((1,5,10,30,60),rr):
+                                    if minute<=delay or minute>horizon:
+                                        continue
+                                    gross = (ret-entry)/(1-entry/100)
+                                    reason = 'target' if tp is not None and gross>=tp else 'stop' if sl is not None and gross<=-sl else 'time' if minute==horizon else None
+                                    if reason is not None:
+                                        pnl.append(gross-cost)
+                                        exits[reason]+=1
+                                        # Stored closes can be up to 60s late; reserve extra minute.
+                                        free_at=ts+timedelta(minutes=minute+1)
+                                        break
+                            equity=peak=drawdown=0.0
+                            streak=worst=0
+                            for ret in pnl:
+                                equity+=ret
+                                peak=max(peak,equity)
+                                drawdown=max(drawdown,peak-equity)
+                                streak=streak+1 if ret<0 else 0
+                                worst=max(worst,streak)
+                            wins=[v for v in pnl if v>0]
+                            losses=[v for v in pnl if v<0]
+                            n=len(pnl)
+                            results.append(dict(delay_checkpoint_min=delay,horizon=horizon,tp=tp,sl=sl,cost=cost,n=n,net=round(sum(pnl)/n,5) if n else None,pf=round(sum(wins)/-sum(losses),4) if losses else None,positive=round(100*len(wins)/n,2) if n else None,drawdown_fixed_notional_pct=round(drawdown,4),loss_streak=worst,mean_winner_usdt_at_500=round(5*sum(wins)/len(wins),4) if wins else None,exits=exits))
+            emit('RESULTS', {'period':period,'rule':rule,'results':results})
+        emit('COMPLETE','checkpoint exits only; one position globally per candidate/config; fixed notional; no intrabar TP/SL, actual fills or fresh holdout; no writes or trades')
+    except Exception as exc:
+        emit('FAIL', {'type':type(exc).__name__,'sqlstate':getattr(exc,'pgcode',None)})
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 if __name__ == "__main__":
     get_redis_client()
 
@@ -4058,8 +4153,8 @@ if __name__ == "__main__":
         development_self_test()
 
         # One read-only historical audit per process start.
-        threading.Thread(target=run_adaptive_research_dec2026,
-                         name="signals2-adaptive-research", daemon=True).start()
+        threading.Thread(target=run_execution_research_dec2026,
+                         name="signals2-execution-research", daemon=True).start()
 
         if os.environ.get("SIGNALS2_AI_TEST_ON_START", "").strip().lower() == "true":
             run_ai_one_shot_diagnostic()
