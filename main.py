@@ -3981,20 +3981,20 @@ def run_historical_audit_dec2026():
             conn.close()
 
 
-def run_scalping_research_dec2026():
+def run_adaptive_research_dec2026():
     """Fixed-rule exploratory research; never used for live decisions."""
     import json
     import psycopg2
     conn = None
     def emit(label, data):
-        print('SCALPING RESEARCH: '+label+' '+json.dumps(data, default=str, separators=(',', ':')), flush=True)
+        print('ADAPTIVE RESEARCH: '+label+' '+json.dumps(data, default=str, separators=(',', ':')), flush=True)
     try:
         conn = psycopg2.connect(os.environ['SIGNALS2_DATABASE_URL'], connect_timeout=10)
         conn.set_session(readonly=True, isolation_level='REPEATABLE READ')
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = '90s'")
             cur.execute("SET LOCAL lock_timeout = '3s'")
-            emit('START', 'fixed historical windows; exploratory only; no writes or trades')
+            emit('START', 'development-ranked regime research; no writes or trades')
             def query(label, sql):
                 cur.execute(sql)
                 names = [d[0] for d in cur.description]
@@ -4014,37 +4014,35 @@ def run_scalping_research_dec2026():
                 AND o.created_at < '2026-12-01 00:00+00'
                 AND NOT (o.created_at >= '2026-11-17 23:00+00' AND o.created_at < '2026-11-18 00:00+00')
                 AND NOT (o.created_at >= '2026-11-24 23:00+00' AND o.created_at < '2026-11-25 00:00+00'))'''
-            query('COVERAGE',base+''' SELECT period,count(*) n,count(rsi) rsi,count(macd) macd,count(mom) momentum,count(vol) volume,count(atr) atr,count(trend) trend FROM raw GROUP BY period ORDER BY period''')
-            query('TREND_VALUES',base+''' SELECT trend,count(*) n FROM raw GROUP BY trend ORDER BY n DESC LIMIT 15''')
-            # Predeclared rules, no optimisation on validation/recent rows.
-            rules = ''' , scored AS (SELECT period,direction,symbol,created_at,rule,horizon,ret
-                FROM raw CROSS JOIN LATERAL (VALUES
-                ('baseline',true),('momentum_follow',s*mom>0),('momentum_reverse',s*mom<0),
-                ('macd_follow',s*macd>0),('momentum_macd',s*mom>0 AND s*macd>0),
-                ('rsi_follow',(s=1 AND rsi BETWEEN 52 AND 68) OR (s=-1 AND rsi BETWEEN 32 AND 48)),
+            # Explicit crypto allowlist: other instruments remain unclassified, not assumed crypto.
+            base += """ , crypto AS MATERIALIZED (SELECT *, CASE WHEN atr<0.15 THEN 'low' WHEN atr<0.4 THEN 'medium' ELSE 'high' END volatility,
+                CASE WHEN extract(hour FROM created_at AT TIME ZONE 'UTC')<8 THEN '00-08' WHEN extract(hour FROM created_at AT TIME ZONE 'UTC')<16 THEN '08-16' ELSE '16-24' END utc_session
+                FROM raw WHERE symbol IN ('BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','AVAXUSDT','LINKUSDT','LTCUSDT','BCHUSDT','DOTUSDT','TRXUSDT','ZECUSDT','SUIUSDT','TONUSDT','NEARUSDT','APTUSDT','UNIUSDT','AAVEUSDT')
+                AND rsi BETWEEN 0 AND 100 AND atr>=0 AND vol>=0 AND trend IN ('STRONG_BEARISH','BEARISH','NEUTRAL','BULLISH','STRONG_BULLISH'))"""
+            query('UNIVERSE',base+" SELECT period,symbol,count(*) n FROM raw GROUP BY period,symbol ORDER BY period,symbol")
+            query('COVERAGE',base+" SELECT period,count(*) n,count(DISTINCT symbol) symbols FROM crypto GROUP BY period ORDER BY period")
+            rules = """ , scored AS (SELECT period,direction,symbol,created_at,trend,volatility,utc_session,rule,horizon,ret
+                FROM crypto CROSS JOIN LATERAL (VALUES
+                ('baseline',true),('momentum',s*mom>0),('reversal',s*mom<0),('macd',s*macd>0),
+                ('momentum_macd',s*mom>0 AND s*macd>0),
                 ('rsi_reverse',(s=1 AND rsi<30) OR (s=-1 AND rsi>70)),
-                ('volume_momentum',vol>=1.5 AND s*mom>0),
                 ('volume_macd',vol>=1.5 AND s*macd>0),
-                ('trend_momentum',((s=1 AND upper(trend) IN ('BULLISH','UPTREND','UP')) OR (s=-1 AND upper(trend) IN ('BEARISH','DOWNTREND','DOWN'))) AND s*mom>0),
-                ('volatile_momentum',atr>=0.3 AND s*mom>0),
                 ('combined',vol>=1.2 AND s*mom>0 AND s*macd>0 AND ((s=1 AND rsi BETWEEN 52 AND 68) OR (s=-1 AND rsi BETWEEN 32 AND 48)))
-                ) AS rules(rule,passes)
-                CROSS JOIN LATERAL (VALUES ('1m',r1),('5m',r5),('10m',r10),('30m',r30),('60m',r60)) AS horizons(horizon,ret)
-                WHERE passes AND ret IS NOT NULL),
-                agg AS MATERIALIZED (SELECT period,direction,rule,horizon,count(*) n,count(DISTINCT symbol) symbols,
-                count(DISTINCT (created_at AT TIME ZONE 'UTC')::date) days,
+                ) rules(rule,passes) CROSS JOIN LATERAL (VALUES ('5m',r5),('10m',r10),('30m',r30),('60m',r60)) horizons(horizon,ret)
+                WHERE passes AND ret IS NOT NULL AND abs(ret)<=100),
+                agg AS MATERIALIZED (SELECT period,direction,rule,horizon,trend,
+                CASE WHEN grouping(volatility)=0 THEN 'volatility:'||volatility WHEN grouping(symbol)=0 THEN 'symbol:'||symbol WHEN grouping(utc_session)=0 THEN 'session:'||utc_session ELSE 'all' END segment,
+                count(*) n,count(DISTINCT symbol) symbols,count(DISTINCT (created_at AT TIME ZONE 'UTC')::date) days,
                 round(avg(ret-0.12)::numeric,5) net12,round(avg(ret-0.25)::numeric,5) net25,
                 round(100*avg((ret>0.12)::int),2) positive12,
-                round((sum(greatest(ret-0.12,0))/nullif(sum(greatest(0.12-ret,0)),0))::numeric,4) pf12
-                FROM scored GROUP BY period,direction,rule,horizon),
-                ranked AS (SELECT *,row_number() OVER (PARTITION BY direction ORDER BY net12 DESC,rule,horizon) rank
-                FROM agg WHERE period='development' AND n>=500 AND days>=14 AND symbols>=5 AND rule<>'baseline'),
-                chosen AS (SELECT direction,rule,horizon FROM ranked WHERE rank<=8
-                UNION SELECT DISTINCT direction,rule,horizon FROM agg WHERE rule='baseline')
-                SELECT a.* FROM agg a JOIN chosen c USING(direction,rule,horizon)
-                ORDER BY direction,rule,horizon,period'''
+                round((sum(greatest(ret-0.25,0))/nullif(sum(greatest(0.25-ret,0)),0))::numeric,4) pf25
+                FROM scored GROUP BY period,direction,rule,horizon,trend,GROUPING SETS ((),(volatility),(symbol),(utc_session))),
+                ranked AS (SELECT *,row_number() OVER (PARTITION BY direction ORDER BY net25 DESC,rule,horizon,trend,segment) rank FROM agg
+                WHERE period='development' AND n>=200 AND days>=14 AND (symbols>=3 OR segment LIKE 'symbol:%')),
+                chosen AS (SELECT direction,rule,horizon,trend,segment FROM ranked WHERE rank<=12)
+                SELECT a.* FROM agg a JOIN chosen c USING(direction,rule,horizon,trend,segment) ORDER BY direction,rule,horizon,trend,segment,period"""
             query('RESULTS',base+rules)
-            emit('COMPLETE','fixed-time returns only; overlapping samples; 0.12 and 0.25 percentage-point cost scenarios; historical windows already observed in aggregate, not a fresh holdout; no TP/SL or execution simulation')
+            emit('COMPLETE','exploratory only; explicit crypto allowlist; returns outside +/-100 percent excluded; overlapping samples; development-ranked; historical validation not fresh; no execution simulation')
     except Exception as exc:
         emit('FAIL', {'type':type(exc).__name__,'sqlstate':getattr(exc,'pgcode',None)})
     finally:
@@ -4060,8 +4058,8 @@ if __name__ == "__main__":
         development_self_test()
 
         # One read-only historical audit per process start.
-        threading.Thread(target=run_scalping_research_dec2026,
-                         name="signals2-scalping-research", daemon=True).start()
+        threading.Thread(target=run_adaptive_research_dec2026,
+                         name="signals2-adaptive-research", daemon=True).start()
 
         if os.environ.get("SIGNALS2_AI_TEST_ON_START", "").strip().lower() == "true":
             run_ai_one_shot_diagnostic()
