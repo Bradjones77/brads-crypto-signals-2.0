@@ -4693,11 +4693,105 @@ def run_stage17_paper():
         if conn is not None: conn.close()
 
 
+def run_stage171_paper():
+    """Persistent forward OHLC paper ledger, isolated from signal decisions."""
+    import psycopg2
+    def emit(label, **data):
+        print('STAGE 17.1 PAPER: '+label+' '+json.dumps(data,default=str),flush=True)
+    conn=None
+    try:
+        if not DEVELOPMENT_MODE or LIVE_SCANNING_ENABLED:
+            emit('SKIP',reason='development safety guard'); return
+        conn=psycopg2.connect(os.environ['SIGNALS2_DATABASE_URL'],connect_timeout=10)
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout='3s'")
+            cur.execute("SET LOCAL statement_timeout='30s'")
+            cur.execute('SELECT pg_try_advisory_xact_lock(17120261203)')
+            if not cur.fetchone()[0]: return
+            cur.execute('''CREATE TABLE IF NOT EXISTS signals2_paper_stage171 (
+                observed_at timestamptz NOT NULL, symbol text NOT NULL,
+                direction text NOT NULL, entry_ms bigint NOT NULL, reserved_until_ms bigint NOT NULL,
+                entry_price double precision NOT NULL, stop_price double precision NOT NULL,
+                target_price double precision NOT NULL, gross_pct double precision NOT NULL,
+                exit_reason text NOT NULL, recorded_at timestamptz DEFAULT now(),
+                PRIMARY KEY(observed_at,symbol,direction))''')
+            cur.execute('SELECT max(reserved_until_ms) FROM signals2_paper_stage171')
+            free=cur.fetchone()[0] or 0
+            cur.execute('''SELECT DISTINCT created_at,symbol,direction FROM signals2_opportunities
+                WHERE strategy_version='SIGNALS2_SCANNER_MEMORY_AI_V1'
+                AND symbol IN ('BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','AVAXUSDT','LINKUSDT','LTCUSDT','BCHUSDT','DOTUSDT','TRXUSDT','ZECUSDT','SUIUSDT','TONUSDT','NEARUSDT','APTUSDT','UNIUSDT','AAVEUSDT')
+                AND created_at >= '2026-12-02 21:15+00'::timestamptz
+                AND created_at >= to_timestamp(%s / 1000.0)
+                AND created_at <= now()-interval '65 minutes'
+                AND CASE WHEN jsonb_typeof(technical_features->'5m_rsi')='number' THEN
+                    (direction='SHORT' AND technical_features->>'5m_trend'='BULLISH' AND (technical_features->>'5m_rsi')::double precision>70 AND (technical_features->>'5m_rsi')::double precision<=100)
+                    OR (direction='LONG' AND technical_features->>'5m_trend'='BEARISH' AND (technical_features->>'5m_rsi')::double precision>=0 AND (technical_features->>'5m_rsi')::double precision<30)
+                    ELSE false END ORDER BY created_at,symbol,direction LIMIT 500''',(free,))
+            rows=cur.fetchall(); added=0
+            cur.execute("""SELECT CASE
+                WHEN symbol NOT IN ('BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','AVAXUSDT','LINKUSDT','LTCUSDT','BCHUSDT','DOTUSDT','TRXUSDT','ZECUSDT','SUIUSDT','TONUSDT','NEARUSDT','APTUSDT','UNIUSDT','AAVEUSDT') THEN 'outside_allowlist'
+                WHEN created_at > now()-interval '65 minutes' THEN 'awaiting_maturity'
+                WHEN jsonb_typeof(technical_features->'5m_rsi') IS DISTINCT FROM 'number' THEN 'missing_rsi'
+                WHEN (direction='SHORT' AND technical_features->>'5m_trend'='BULLISH' AND (technical_features->>'5m_rsi')::double precision>70 AND (technical_features->>'5m_rsi')::double precision<=100)
+                  OR (direction='LONG' AND technical_features->>'5m_trend'='BEARISH' AND (technical_features->>'5m_rsi')::double precision>=0 AND (technical_features->>'5m_rsi')::double precision<30) THEN 'setup_match'
+                ELSE 'setup_not_matched' END AS reason, count(*)
+                FROM signals2_opportunities WHERE strategy_version='SIGNALS2_SCANNER_MEMORY_AI_V1'
+                AND created_at >= greatest('2026-12-02 21:15+00'::timestamptz,now()-interval '24 hours') GROUP BY 1""")
+            emit('COVERAGE',window='last 24h',counts=dict(cur.fetchall()),candidate_rows=len(rows),reserved_until_ms=free)
+            overlap=0; missing=0
+            for ts,symbol,direction in rows:
+                if ts.timestamp()*1000<free:
+                    overlap+=1; continue
+                if added>=12: break
+                start=(int(ts.timestamp())//60+2)*60000; end=start+59*60000
+                try:
+                    candles=bitget_market.get_historical_1m_candles(symbol,start,end)
+                    if [c['timestamp'] for c in candles]!=list(range(start,end,60000)): raise ValueError('coverage')
+                    entry=float(candles[0]['open']); sign=1 if direction=='LONG' else -1
+                    stop=entry*(1-sign*.01); target=entry*(1+sign*.008)
+                    import math
+                    for c in candles:
+                        op,hi,lo,cl=map(float,(c['open'],c['high'],c['low'],c['close']))
+                        if not all(math.isfinite(v) and v>0 for v in (op,hi,lo,cl)) or not lo<=min(op,cl)<=max(op,cl)<=hi: raise ValueError('ohlc')
+                    gross=100*sign*(float(candles[-1]['close'])-entry)/entry; reason='TIME'
+                    for c in candles:
+                        op,hi,lo=map(float,(c['open'],c['high'],c['low']))
+                        if (lo<=stop if sign==1 else hi>=stop):
+                            gross=100*sign*((min(op,stop) if sign==1 else max(op,stop))-entry)/entry; reason='STOP'; break
+                        if (hi>=target if sign==1 else lo<=target):
+                            gross=.8; reason='TARGET'; break
+                except Exception as exc:
+                    missing+=1; emit('MISSING',symbol=symbol,observed_at=ts,error_type=type(exc).__name__); break
+                cur.execute('''INSERT INTO signals2_paper_stage171(observed_at,symbol,direction,entry_ms,reserved_until_ms,entry_price,stop_price,target_price,gross_pct,exit_reason) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING''',(ts,symbol,direction,start,end,entry,stop,target,gross,reason))
+                added+=cur.rowcount; free=end
+                time.sleep(1)
+            cur.execute('SELECT direction,gross_pct FROM signals2_paper_stage171 ORDER BY observed_at,symbol,direction')
+            history=cur.fetchall()
+        conn.commit()
+        for side in ('ALL','LONG','SHORT'):
+            for cost in (.25,.35):
+                vals=[5*(g-cost) for d,g in history if side=='ALL' or d==side]; equity=1000.; peak=equity; dd=0.
+                for v in vals:
+                    equity+=v; peak=max(peak,equity); dd=max(dd,peak-equity)
+                wins=[v for v in vals if v>0]
+                emit('RESULT',direction=side,cost_pct=cost,n=len(vals),net_usdt=round(sum(vals),4),virtual_balance=round(equity,4),drawdown=round(dd,4),win_pct=round(100*len(wins)/len(vals),2) if vals else None,mean_win=round(sum(wins)/len(wins),4) if wins else None)
+        emit('COMPLETE',added=added,total=len(history),overlap_skipped=overlap,missing=missing,mode='24/7 experimental',live_decisions_changed=False,cutoff='2026-12-02 21:15 UTC',limitations='delayed OHLC simulation; fixed 500 notional; virtual 1000 starting balance; mirrored LONG exploratory; no actual fills; missing candle blocks progress; no capital sizing or confidence calibration')
+    except Exception as exc:
+        emit('FAIL',error_type=type(exc).__name__,sqlstate=getattr(exc,'pgcode',None))
+    finally:
+        if conn is not None: conn.close()
+
+
+
 def run_stage161_worker():
     run_stage161_api_probe()
+    next_benchmark=0.0
     while True:
-        run_stage17_paper()
-        time.sleep(3600)
+        if time.monotonic() >= next_benchmark:
+            run_stage17_paper()
+            next_benchmark=time.monotonic()+3600
+        run_stage171_paper()
+        time.sleep(300)
 
 
 
