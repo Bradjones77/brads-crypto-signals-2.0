@@ -4783,6 +4783,87 @@ def run_stage171_paper():
 
 
 
+def stage172_replay(candles, direction, target_pct, stop_pct, trailing=False):
+    import math
+    sign = 1 if direction == 'LONG' else -1
+    bars = [tuple(map(float,(c['open'],c['high'],c['low'],c['close']))) for c in candles]
+    if not bars or any(not all(math.isfinite(v) and v>0 for v in b) or not b[2]<=min(b[0],b[3])<=max(b[0],b[3])<=b[1] for b in bars):
+        raise ValueError('invalid OHLC')
+    entry=bars[0][0]; stop=-stop_pct; mfe=0.; mae=0.
+    for op,hi,lo,cl in bars:
+        opening=100*sign*(op/entry-1)
+        favorable=100*sign*((hi if sign==1 else lo)/entry-1)
+        adverse=100*sign*((lo if sign==1 else hi)/entry-1)
+        # Stop first on ambiguous bars. Trailing updates apply only to next bar.
+        if adverse<=stop:
+            gross=min(opening,stop); reason='STOP'; break
+        if target_pct is not None and favorable>=target_pct:
+            gross=target_pct; reason='TARGET'; break
+        mfe=max(mfe,favorable); mae=min(mae,adverse)
+        if trailing and mfe>=.8:
+            stop=max(stop,mfe-.5)
+    else:
+        gross=100*sign*(bars[-1][3]/entry-1); reason='TIME'
+    # Full horizon excursions are diagnostics, not attainable exit prices.
+    full_mfe=max(0.,max(100*sign*((b[1] if sign==1 else b[2])/entry-1) for b in bars))
+    full_mae=min(0.,min(100*sign*((b[2] if sign==1 else b[1])/entry-1) for b in bars))
+    return gross,reason,full_mfe,full_mae
+
+
+def run_stage172_profit():
+    import psycopg2
+    def emit(label,**data):
+        print('STAGE 17.2 PROFIT: '+label+' '+json.dumps(data,default=str),flush=True)
+    configs=(('benchmark',.8,1.,False),('protection',.8,.5,False),('balanced',1.,.5,False),('higher',1.5,.5,False),('extended',2.,.5,False),('trailing',None,.5,True))
+    conn=None
+    try:
+        if not DEVELOPMENT_MODE or LIVE_SCANNING_ENABLED: return
+        conn=psycopg2.connect(os.environ['SIGNALS2_DATABASE_URL'],connect_timeout=10)
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout='3s'")
+            cur.execute("SET LOCAL statement_timeout='30s'")
+            cur.execute('SELECT pg_try_advisory_xact_lock(17220261204)')
+            if not cur.fetchone()[0]: return
+            cur.execute('''CREATE TABLE IF NOT EXISTS signals2_paper_stage172 (
+                observed_at timestamptz NOT NULL,symbol text NOT NULL,direction text NOT NULL,
+                policy text NOT NULL,gross_pct double precision NOT NULL,exit_reason text NOT NULL,
+                mfe_pct double precision NOT NULL,mae_pct double precision NOT NULL,
+                PRIMARY KEY(observed_at,symbol,direction,policy))''')
+            cur.execute('''SELECT b.observed_at,b.symbol,b.direction,b.entry_ms,b.reserved_until_ms,b.gross_pct
+                FROM signals2_paper_stage171 b WHERE NOT EXISTS (
+                SELECT 1 FROM signals2_paper_stage172 p WHERE p.observed_at=b.observed_at AND p.symbol=b.symbol AND p.direction=b.direction AND p.policy='benchmark')
+                ORDER BY b.observed_at,b.symbol,b.direction LIMIT 6''')
+            rows=cur.fetchall(); added=0; missing=0
+            for ts,symbol,direction,start,end,baseline in rows:
+                try:
+                    candles=bitget_market.get_historical_1m_candles(symbol,start,end)
+                    if [c['timestamp'] for c in candles]!=list(range(start,end,60000)): raise ValueError('coverage')
+                    results=[(name,*stage172_replay(candles,direction,tp,sl,tr)) for name,tp,sl,tr in configs]
+                    if abs(results[0][1]-baseline)>1e-6: raise ValueError('benchmark mismatch')
+                except Exception as exc:
+                    missing+=1; emit('MISSING',symbol=symbol,observed_at=ts,error_type=type(exc).__name__); continue
+                for name,gross,reason,mfe,mae in results:
+                    cur.execute('''INSERT INTO signals2_paper_stage172 VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING''',(ts,symbol,direction,name,gross,reason,mfe,mae))
+                added+=1; time.sleep(1)
+            cur.execute('SELECT policy,gross_pct,mfe_pct,mae_pct FROM signals2_paper_stage172 ORDER BY observed_at,symbol,direction')
+            history=cur.fetchall()
+        conn.commit()
+        for name,*_ in configs:
+            subset=[(g,m,a) for p,g,m,a in history if p==name]
+            for cost in (.25,.35):
+                vals=[5*(g-cost) for g,m,a in subset]; wins=[v for v in vals if v>0]; losses=[v for v in vals if v<0]
+                equity=peak=1000.; dd=0.
+                for v in vals:
+                    equity+=v; peak=max(peak,equity); dd=max(dd,peak-equity)
+                n=len(vals)
+                emit('RESULT',policy=name,cost_pct=cost,n=n,net_usdt=round(sum(vals),4),mean_net=round(sum(vals)/n,4) if n else None,win_pct=round(100*len(wins)/n,2) if n else None,mean_win=round(sum(wins)/len(wins),4) if wins else None,profit_factor=round(sum(wins)/-sum(losses),4) if losses else None,drawdown=round(dd,4),mean_full_horizon_mfe_pct=round(sum(m for g,m,a in subset)/n,4) if n else None,mean_full_horizon_mae_pct=round(sum(a for g,m,a in subset)/n,4) if n else None,mean_peak_gap_pct=round(sum(m-g for g,m,a in subset)/n,4) if n else None)
+        emit('COMPLETE',added=added,missing=missing,live_decisions_changed=False,limitations='matched Stage 17.1 entries only; historical and forward mixed; fixed 500 notional; OHLC stop first; trailing next bar; no actual fills; full horizon peak gap not executable profit; no universe expansion')
+    except Exception as exc:
+        emit('FAIL',error_type=type(exc).__name__,sqlstate=getattr(exc,'pgcode',None))
+    finally:
+        if conn is not None: conn.close()
+
+
 def run_stage161_worker():
     run_stage161_api_probe()
     next_benchmark=0.0
@@ -4791,6 +4872,7 @@ def run_stage161_worker():
             run_stage17_paper()
             next_benchmark=time.monotonic()+3600
         run_stage171_paper()
+        run_stage172_profit()
         time.sleep(300)
 
 
